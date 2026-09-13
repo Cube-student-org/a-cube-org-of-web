@@ -10,13 +10,11 @@
 function syncHomeFacts() {
   var arts = CHARTER.meta.articles;
   var chaps = CHARTER.meta.chapters;
-  var insts = ORG_CHART.core.length + ORG_CHART.functions.length;
 
   setText('#stat-articles', arts);
   setText('#stat-chapters', chaps);
   setText('#stat-articles-2', arts);
   setText('#stat-chapters-2', chaps);
-  setText('#stat-institutions', insts);
 
   // 组织名与定位也一并同步，改 content.js 后无需再改 HTML
   setText('#foot-name', ORG.name);
