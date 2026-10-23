@@ -610,8 +610,28 @@ details.disclosure > summary:hover { background: var(--c-bg-2); }
   padding: 0 3px; border-radius: var(--r-sm);
   background: var(--c-primary-soft);
   border-bottom: 1px solid var(--c-primary-line);
+  /* 行内引用在正文里，不能让 padding 撑开行高；点击区域靠触屏媒体查询单独放大 */
+  display: inline-block;
+  line-height: 1.5;
 }
 .art-ref:hover { background: var(--c-primary-line); text-decoration: none; }
+
+/* 触屏设备：条文交叉引用与面包屑都放大到 32px 以上的可点击高度。
+   手机上 16px 高的行内链接几乎点不中，而这两个是章程页最高频的跳转。 */
+@media (pointer: coarse) {
+  .art-ref {
+    padding: 6px 5px;
+    min-height: 32px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .breadcrumb a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+    padding: 0 2px;
+  }
+}
 
 /* 锚点跳转的落点要能看见：否则点完链接不知道跳到了哪一条 */
 .article:target {
