@@ -28,7 +28,7 @@
 ## 目录
 
 ```
-*.html              7 个页面（首页/关于/章程/赛事/成绩/登录/管理台）
+*.html              9 个页面（首页/关于/章程/赛事/成绩/论坛/帖子/登录/管理台）
 css/style.css       设计令牌 + 全站样式
 js/config.js        后端地址与调用封装
 js/session.js       登录会话持久化
@@ -38,6 +38,7 @@ js/ui.js            转义 / 提示 / 按钮守卫 / 三态渲染
 js/content.js       ★ 组织内容数据（改文案先看这里）
 js/site.js          导航、页脚、架构图等共用渲染
 js/md.js            迷你 Markdown 渲染器（章程正文用，零依赖）
+js/forum.js         论坛公共层（接口封装 / 时间格式 / 状态标签）
 js/page-*.js        各页面逻辑
 js/consent.js       首次访问的访问须知门禁
 js/captcha.js       登录页本地验证码（Canvas，非安全边界）

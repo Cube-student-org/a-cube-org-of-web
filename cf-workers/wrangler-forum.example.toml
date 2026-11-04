@@ -1,0 +1,11 @@
+name = "cube-forum-dev"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# 本地开发用：wrangler dev --config cf-workers/wrangler-forum.toml
+# 本文件只给本地测试 D1，不参与线上部署（线上用的是 cf-workers/ 下已有配置）
+[[d1_databases]]
+binding = "FORUM_DB"
+database_name = "cube-forum"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "."

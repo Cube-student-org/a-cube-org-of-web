@@ -1387,3 +1387,203 @@ html[data-consent-pending] body > *:not(.consent-gate) { visibility: hidden; }
   .con-switch { display: flex; width: 100%; }
   .con-switch-btn { flex: 1 1 auto; }
 }
+
+/* ==========================================================================
+   论坛（posts.html / post.html）
+   --------------------------------------------------------------------------
+   与全站同一套令牌：卡片、胶囊、徽章都复用既有组件，只补论坛特有的排版。
+   触屏下所有可点元素不小于 32px。
+   ========================================================================== */
+
+.page-head-tight { padding: var(--sp-6) 0 var(--sp-4); }
+
+/* ---------------- 工具栏 ---------------- */
+
+.forum-toolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: var(--sp-4); flex-wrap: wrap;
+  margin-bottom: var(--sp-5);
+}
+.forum-cats { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.forum-chip {
+  min-height: 34px; padding: 0 var(--sp-3);
+  border: 1px solid var(--c-border-strong); border-radius: 999px;
+  background: var(--c-bg); color: var(--c-text-2);
+  font: inherit; font-size: var(--fs-sm); cursor: pointer;
+  transition: background var(--ease), border-color var(--ease), color var(--ease);
+}
+.forum-chip:hover { background: var(--c-bg-3); }
+.forum-chip.is-active {
+  background: var(--c-primary); border-color: var(--c-primary); color: var(--c-text-inv);
+}
+.forum-toolbar-right { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+.forum-search { display: flex; gap: var(--sp-2); }
+.forum-search .input { width: 15rem; max-width: 46vw; padding: var(--sp-2) var(--sp-3); font-size: var(--fs-sm); }
+.forum-mine-label {
+  display: inline-flex; align-items: center; gap: var(--sp-2);
+  font-size: var(--fs-sm); color: var(--c-text-2); min-height: 34px; cursor: pointer;
+}
+
+/* ---------------- 发帖面板 ---------------- */
+
+.forum-compose {
+  background: var(--c-bg-2);
+  border: 1px solid var(--c-border); border-radius: var(--r-lg);
+  padding: var(--sp-5); margin-bottom: var(--sp-6);
+}
+.forum-compose-title { font-size: var(--fs-lg); margin-bottom: var(--sp-4); }
+.forum-compose .field + .field { margin-top: var(--sp-4); }
+.forum-textarea { resize: vertical; min-height: 8rem; line-height: 1.7; }
+.forum-compose .btn-row { margin-top: var(--sp-4); }
+
+/* ---------------- 列表 ---------------- */
+
+.forum-list-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  margin-bottom: var(--sp-3);
+}
+.forum-count { font-size: var(--fs-sm); color: var(--c-text-3); }
+
+.forum-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--c-border); }
+.forum-item {
+  display: flex; align-items: flex-start; gap: var(--sp-4);
+  padding: var(--sp-4) 0;
+  border-bottom: 1px solid var(--c-border);
+}
+.forum-item-main { flex: 1 1 auto; min-width: 0; color: inherit; }
+.forum-item-main:hover { text-decoration: none; }
+.forum-item-main:hover .forum-item-title { color: var(--c-primary); }
+.forum-item-top { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.forum-item-title {
+  font-size: var(--fs-base); font-weight: 600; line-height: 1.5;
+  margin: 0; transition: color var(--ease);
+}
+.forum-item-excerpt {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-sm); color: var(--c-text-2); line-height: 1.65;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.forum-item-meta {
+  margin-top: var(--sp-2);
+  display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap;
+  font-size: var(--fs-xs); color: var(--c-text-3);
+}
+.forum-cat {
+  padding: 0 var(--sp-2); border-radius: var(--r-sm);
+  background: var(--c-primary-soft); color: var(--c-primary-dark);
+}
+.forum-item-stats {
+  flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: var(--sp-1);
+  font-size: var(--fs-xs); color: var(--c-text-3); white-space: nowrap;
+  padding-top: var(--sp-1);
+}
+
+.forum-pager {
+  display: flex; align-items: center; justify-content: center; gap: var(--sp-4);
+  margin-top: var(--sp-6);
+}
+.forum-pager-info { font-size: var(--fs-sm); color: var(--c-text-3); }
+
+/* ---------------- 详情 ---------------- */
+
+.forum-post {
+  background: var(--c-bg);
+  border: 1px solid var(--c-border); border-radius: var(--r-lg);
+  padding: var(--sp-6);
+}
+.forum-post-cat {
+  display: inline-block; margin-bottom: var(--sp-2);
+  padding: 0 var(--sp-2); border-radius: var(--r-sm);
+  background: var(--c-primary-soft); color: var(--c-primary-dark);
+  font-size: var(--fs-xs);
+}
+.forum-post-badges { display: inline-flex; gap: var(--sp-2); margin-left: var(--sp-2); }
+.forum-post-title {
+  font-size: var(--fs-xl); line-height: 1.35; letter-spacing: -.01em;
+  margin: var(--sp-2) 0 var(--sp-3);
+}
+.forum-post-meta {
+  display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap;
+  font-size: var(--fs-sm); color: var(--c-text-3);
+}
+.forum-post-body {
+  margin-top: var(--sp-5); padding-top: var(--sp-5);
+  border-top: 1px solid var(--c-border);
+  font-size: var(--fs-base); line-height: 1.9; color: var(--c-text);
+  overflow-wrap: anywhere;
+}
+.forum-post-body p { margin: 0 0 var(--sp-4); }
+.forum-post-body p:last-child { margin-bottom: 0; }
+.forum-post-actions {
+  margin-top: var(--sp-5); padding-top: var(--sp-4);
+  border-top: 1px solid var(--c-border);
+  display: flex; gap: var(--sp-2); flex-wrap: wrap;
+}
+.forum-locked-note {
+  margin-top: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--c-warn-soft); color: var(--c-warn);
+  border-radius: var(--r-md); font-size: var(--fs-sm);
+}
+
+/* ---------------- 评论 ---------------- */
+
+.forum-comment-section { margin-top: var(--sp-8); }
+.forum-comment-title { font-size: var(--fs-lg); margin-bottom: var(--sp-4); }
+.forum-comments, .forum-comments-children { list-style: none; margin: 0; padding: 0; }
+.forum-comments > .forum-comment { border-top: 1px solid var(--c-border); }
+.forum-comment { padding: var(--sp-4) 0; }
+.forum-comments-children {
+  margin-top: var(--sp-3); margin-left: var(--sp-4); padding-left: var(--sp-4);
+  border-left: 2px solid var(--c-border);
+}
+.forum-comments-children .forum-comment { padding: var(--sp-3) 0; }
+.fc-head {
+  display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap;
+  font-size: var(--fs-sm); color: var(--c-text-3);
+}
+.fc-name { font-weight: 600; color: var(--c-text); }
+.fc-body {
+  margin-top: var(--sp-2);
+  font-size: var(--fs-sm); line-height: 1.8; color: var(--c-text-2);
+  overflow-wrap: anywhere;
+}
+.fc-body p { margin: 0 0 var(--sp-2); }
+.fc-body p:last-child { margin-bottom: 0; }
+.fc-actions { margin-top: var(--sp-2); display: flex; gap: var(--sp-1); }
+.fc-actions .link-btn:hover { color: var(--c-primary); background: var(--c-primary-soft); }
+
+.forum-comment-compose { margin-top: var(--sp-5); }
+.reply-hint {
+  display: flex; align-items: center; gap: var(--sp-3);
+  margin-bottom: var(--sp-2); font-size: var(--fs-sm); color: var(--c-primary-dark);
+  background: var(--c-primary-soft); padding: var(--sp-2) var(--sp-3); border-radius: var(--r-md);
+}
+
+/* ---------------- 窄屏 ---------------- */
+
+@media (max-width: 640px) {
+  .forum-toolbar { flex-direction: column; align-items: stretch; }
+  .forum-toolbar-right { justify-content: space-between; }
+  .forum-search { flex: 1 1 auto; }
+  .forum-search .input { width: 100%; max-width: none; }
+  .forum-item { gap: var(--sp-3); }
+  .forum-item-stats {
+    flex-direction: row; gap: var(--sp-3);
+    padding-top: 0;
+  }
+  .forum-item-stats span:nth-child(2) { display: none; }  /* 浏览数让位给回复/赞 */
+  .forum-post { padding: var(--sp-4); }
+  .forum-post-title { font-size: var(--fs-lg); }
+  .forum-post-actions .btn { flex: 1 1 auto; }
+  .forum-comments-children { margin-left: var(--sp-2); padding-left: var(--sp-3); }
+}
+
+/* hidden 属性会被上面的 display 规则盖掉（例如 .forum-pager 的 flex），这里补回来 */
+.forum-mine-label[hidden],
+.forum-pager[hidden],
+.reply-hint[hidden],
+.forum-comment-compose [hidden] { display: none !important; }
+
+/* 详情页正文比图文页稍宽：中文长段落 860px 仍在舒适阅读区间内 */
+.forum-detail-wrap { max-width: 860px; margin-left: auto; margin-right: auto; }

@@ -404,6 +404,539 @@ async function adminCreateUser(request, env) {
   return json({ ok: true, id: newId, user_code: code, role: newRole });
 }
 
+// ============ 论坛模块（Cloudflare D1）============
+// 帖子与评论存 D1；身份仍来自 Supabase Auth。
+// D1 没有 RLS，所以权限判断全部在本层完成——改前端绕不过。
+// Worker 需绑定 D1：wrangler.toml 里 binding = "FORUM_DB"。
+//
+// 审核规则与成绩系统保持一致：
+//   普通用户发帖/评论 → pending；审核员以上 → 直接 approved；
+//   作者能看到自己的 pending 内容，其他人看不到。
+
+const FORUM_RANK = { user: 1, editor: 2, reviewer: 3, admin: 4 };
+const canReviewForum = (role) => (FORUM_RANK[role] || 0) >= 3;
+
+function forumDb(env) {
+  if (!env || !env.FORUM_DB) {
+    throw httpError(500, "论坛数据库未绑定：请在 Worker 设置里添加 D1 绑定 FORUM_DB");
+  }
+  return env.FORUM_DB;
+}
+
+/** 整数参数：缺失/非法/越界一律回落到默认值，避免 SQL 里出现 NaN */
+function intParam(v, def, min, max) {
+  if (v === null || v === undefined || String(v).trim() === "") return def;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+/** 文本校验：去首尾空白、拦空串、拦超长，并剔除控制字符 */
+function forumText(v, maxLen, label) {
+  if (typeof v !== "string") throw httpError(400, `${label}不能为空`);
+  const s = v.trim();
+  if (!s) throw httpError(400, `${label}不能为空`);
+  if (s.length > maxLen) throw httpError(400, `${label}最多 ${maxLen} 个字`);
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+}
+
+/**
+ * 解析调用者身份；匿名或无有效 token 返回 null（不抛错，供公开读接口使用）。
+ * 过期的会话不应该让公开页面变成 401。
+ */
+async function forumIdentity(request, env) {
+  const authHeader = request.headers.get("Authorization");
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  try {
+    const { uid, token } = await verifyCallerJwt(env, authHeader);
+    const role = (await fetchUserRole(env, uid, token)) || "user";
+    let name = "用户";
+    try {
+      const resp = await supabaseRest(env, token, "/rest/v1/profiles", "GET",
+        `select=username,user_code&id=eq.${uid}`);
+      const rows = await resp.json();
+      const p = Array.isArray(rows) ? rows[0] : null;
+      if (p && (p.username || p.user_code)) name = p.username || p.user_code;
+    } catch (_) { /* 昵称取不到不影响发帖，回落默认值 */ }
+    return { uid, role, name };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function requireForumIdentity(request, env) {
+  const me = await forumIdentity(request, env);
+  if (!me) throw httpError(401, "需要登录");
+  return me;
+}
+
+const POST_FIELDS = `
+  p.id, p.category_id, p.author_id, p.author_name, p.author_role,
+  p.title, p.body, p.status, p.is_pinned, p.is_locked,
+  p.view_count, p.reply_count, p.last_reply_at, p.created_at, p.updated_at,
+  c.slug AS category_slug, c.name AS category_name,
+  (SELECT COUNT(*) FROM forum_likes l WHERE l.post_id = p.id) AS like_count
+`;
+
+function postRow(r, likedByMe) {
+  return {
+    id: r.id,
+    categoryId: r.category_id,
+    categorySlug: r.category_slug,
+    categoryName: r.category_name,
+    authorId: r.author_id,
+    authorName: r.author_name,
+    authorRole: r.author_role,
+    title: r.title,
+    body: r.body,
+    status: r.status,
+    isPinned: !!r.is_pinned,
+    isLocked: !!r.is_locked,
+    viewCount: r.view_count,
+    replyCount: r.reply_count,
+    lastReplyAt: r.last_reply_at,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    likeCount: Number(r.like_count || 0),
+    likedByMe: !!likedByMe,
+  };
+}
+
+/** GET /forum/categories */
+async function forumCategories(env) {
+  const rows = await forumDb(env).prepare(
+    "SELECT id, slug, name, description, sort_order, min_role FROM forum_categories ORDER BY sort_order, id"
+  ).all();
+  return (rows.results || []).map((c) => ({
+    id: c.id, slug: c.slug, name: c.name, description: c.description,
+    minRole: c.min_role, sortOrder: c.sort_order,
+  }));
+}
+
+/**
+ * GET /forum/posts?category=&q=&page=&pageSize=&mine=1
+ * 默认只返回 approved；mine=1 返回自己的全部状态（需登录）。
+ */
+async function forumListPosts(url, env, me) {
+  const db = forumDb(env);
+  const page = intParam(url.searchParams.get("page"), 1, 1, 100000);
+  const pageSize = intParam(url.searchParams.get("pageSize"), 20, 1, 50);
+  const offset = (page - 1) * pageSize;
+  const category = (url.searchParams.get("category") || "").trim();
+  const q = (url.searchParams.get("q") || "").trim().slice(0, 60);
+  const mine = url.searchParams.get("mine") === "1";
+
+  const where = [];
+  const binds = [];
+
+  if (mine) {
+    if (!me) throw httpError(401, "需要登录");
+    where.push("p.author_id = ?");
+    binds.push(me.uid);
+  } else {
+    where.push("p.status = 'approved'");
+  }
+  if (category) {
+    where.push("c.slug = ?");
+    binds.push(category);
+  }
+  if (q) {
+    where.push("(p.title LIKE ? OR p.body LIKE ?)");
+    binds.push(`%${q}%`, `%${q}%`);
+  }
+
+  const whereSql = "WHERE " + where.join(" AND ");
+
+  const cnt = await db.prepare(
+    `SELECT COUNT(*) AS n FROM forum_posts p
+     JOIN forum_categories c ON c.id = p.category_id ${whereSql}`
+  ).bind(...binds).first();
+  const total = Number((cnt && cnt.n) || 0);
+
+  const list = await db.prepare(
+    `SELECT ${POST_FIELDS} FROM forum_posts p
+     JOIN forum_categories c ON c.id = p.category_id
+     ${whereSql}
+     ORDER BY p.is_pinned DESC, COALESCE(p.last_reply_at, p.created_at) DESC
+     LIMIT ? OFFSET ?`
+  ).bind(...binds, pageSize, offset).all();
+
+  // 一次性查出当前用户点过赞的帖子（避免逐条查询）
+  let liked = new Set();
+  if (me && list.results && list.results.length) {
+    const ids = list.results.map((r) => r.id);
+    const ph = ids.map(() => "?").join(",");
+    const lk = await db.prepare(
+      `SELECT post_id FROM forum_likes WHERE user_id = ? AND post_id IN (${ph})`
+    ).bind(me.uid, ...ids).all();
+    liked = new Set((lk.results || []).map((x) => x.post_id));
+  }
+
+  return {
+    total,
+    page,
+    pageSize,
+    posts: (list.results || []).map((r) => postRow(r, liked.has(r.id))),
+  };
+}
+
+/** GET /forum/posts/:id —— 详情 + 已通过评论（不含正文以外的高频字段） */
+async function forumGetPost(id, env, me, incView) {
+  const db = forumDb(env);
+  const row = await db.prepare(
+    `SELECT ${POST_FIELDS} FROM forum_posts p
+     JOIN forum_categories c ON c.id = p.category_id WHERE p.id = ?`
+  ).bind(id).first();
+
+  if (!row) throw httpError(404, "帖子不存在");
+
+  // 待审/驳回只有作者本人和审核员以上能看
+  if (row.status !== "approved") {
+    const isOwner = me && me.uid === row.author_id;
+    const canSee = isOwner || (me && canReviewForum(me.role));
+    if (!canSee) throw httpError(404, "帖子不存在");
+  }
+
+  if (incView && row.status === "approved") {
+    await db.prepare("UPDATE forum_posts SET view_count = view_count + 1 WHERE id = ?")
+      .bind(id).run();
+  }
+
+  const cmts = await db.prepare(
+    `SELECT id, post_id, parent_id, author_id, author_name, author_role,
+            body, status, created_at
+     FROM forum_comments
+     WHERE post_id = ? AND (status = 'approved' OR author_id = ?)
+     ORDER BY created_at ASC
+     LIMIT 500`
+  ).bind(id, me ? me.uid : "").all();
+
+  let liked = false;
+  if (me) {
+    const lk = await db.prepare("SELECT 1 AS x FROM forum_likes WHERE post_id = ? AND user_id = ?")
+      .bind(id, me.uid).first();
+    liked = !!lk;
+  }
+
+  return {
+    post: postRow(row, liked),
+    comments: (cmts.results || []).map((c) => ({
+      id: c.id,
+      parentId: c.parent_id,
+      authorId: c.author_id,
+      authorName: c.author_name,
+      authorRole: c.author_role,
+      body: c.body,
+      status: c.status,
+      createdAt: c.created_at,
+      isMine: !!(me && me.uid === c.author_id),
+    })),
+  };
+}
+
+/** POST /forum/posts */
+async function forumCreatePost(request, env, me) {
+  const db = forumDb(env);
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object") throw httpError(400, "请求体必须是 JSON 对象");
+
+  const categoryId = Number(body.categoryId);
+  if (!Number.isInteger(categoryId)) throw httpError(400, "请选择板块");
+
+  const cat = await db.prepare(
+    "SELECT id, slug, min_role FROM forum_categories WHERE id = ?"
+  ).bind(categoryId).first();
+  if (!cat) throw httpError(400, "板块不存在");
+
+  // 板块可以设最低发帖角色（例如「公告」只允许编辑员以上）
+  if ((FORUM_RANK[me.role] || 0) < (FORUM_RANK[cat.min_role] || 0)) {
+    throw httpError(403, "你在该板块没有发帖权限");
+  }
+
+  const title = forumText(body.title, 80, "标题");
+  const text = forumText(body.body, 10000, "正文");
+
+  // 审核员以上直接发布；其他角色进待审
+  const status = canReviewForum(me.role) ? "approved" : "pending";
+
+  const r = await db.prepare(
+    `INSERT INTO forum_posts
+       (category_id, author_id, author_name, author_role, title, body, status, last_reply_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))`
+  ).bind(cat.id, me.uid, me.name, me.role, title, text, status).run();
+
+  return json({ ok: true, id: r.meta.last_row_id, status });
+}
+
+/** POST /forum/posts/:id/comments —— parentId 非空即楼中楼（只允许一层） */
+async function forumCreateComment(request, env, me, postId) {
+  const db = forumDb(env);
+  const post = await db.prepare(
+    "SELECT id, status, is_locked FROM forum_posts WHERE id = ?"
+  ).bind(postId).first();
+  if (!post) throw httpError(404, "帖子不存在");
+  if (post.status !== "approved") throw httpError(403, "该帖子尚未通过审核");
+  if (post.is_locked) throw httpError(403, "该帖子已锁定，无法评论");
+
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object") throw httpError(400, "请求体必须是 JSON 对象");
+  const text = forumText(body.body, 2000, "评论");
+
+  let parentId = null;
+  if (body.parentId !== undefined && body.parentId !== null && body.parentId !== "") {
+    parentId = Number(body.parentId);
+    if (!Number.isInteger(parentId)) throw httpError(400, "回复目标不合法");
+    const parent = await db.prepare(
+      "SELECT id, parent_id, post_id FROM forum_comments WHERE id = ?"
+    ).bind(parentId).first();
+    if (!parent || parent.post_id !== post.id) throw httpError(400, "回复目标不存在");
+    // 压平为两层：回复「回复」时，挂到它所属的一级评论上
+    if (parent.parent_id) parentId = parent.parent_id;
+  }
+
+  const status = canReviewForum(me.role) ? "approved" : "pending";
+
+  const r = await db.prepare(
+    `INSERT INTO forum_comments
+       (post_id, parent_id, author_id, author_name, author_role, body, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).bind(post.id, parentId, me.uid, me.name, me.role, text, status).run();
+
+  // 只有真正公开的评论才计入回复数与最后回复时间
+  if (status === "approved") {
+    await db.prepare(
+      `UPDATE forum_posts
+         SET reply_count = reply_count + 1,
+             last_reply_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+       WHERE id = ?`
+    ).bind(post.id).run();
+  }
+
+  return json({ ok: true, id: r.meta.last_row_id, status });
+}
+
+/** POST /forum/posts/:id/like —— 幂等切换 */
+async function forumToggleLike(env, me, postId) {
+  const db = forumDb(env);
+  const post = await db.prepare("SELECT id, status FROM forum_posts WHERE id = ?")
+    .bind(postId).first();
+  if (!post || post.status !== "approved") throw httpError(404, "帖子不存在");
+
+  const existing = await db.prepare(
+    "SELECT 1 AS x FROM forum_likes WHERE post_id = ? AND user_id = ?"
+  ).bind(postId, me.uid).first();
+
+  if (existing) {
+    await db.prepare("DELETE FROM forum_likes WHERE post_id = ? AND user_id = ?")
+      .bind(postId, me.uid).run();
+  } else {
+    // ON CONFLICT 兜底：并发双击不会插入两行
+    await db.prepare(
+      "INSERT INTO forum_likes (post_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING"
+    ).bind(postId, me.uid).run();
+  }
+
+  const c = await db.prepare("SELECT COUNT(*) AS n FROM forum_likes WHERE post_id = ?")
+    .bind(postId).first();
+  return json({ ok: true, liked: !existing, likeCount: Number((c && c.n) || 0) });
+}
+
+/** POST /forum/posts/:id/moderate —— 审核 / 置顶 / 锁定 */
+async function forumModerate(request, env, me, postId) {
+  if (!canReviewForum(me.role)) throw httpError(403, "需要审核员及以上权限");
+  const db = forumDb(env);
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== "object") throw httpError(400, "请求体必须是 JSON 对象");
+
+  const post = await db.prepare("SELECT id, status FROM forum_posts WHERE id = ?")
+    .bind(postId).first();
+  if (!post) throw httpError(404, "帖子不存在");
+
+  const sets = [];
+  const binds = [];
+  const now = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+
+  if (body.action === "approve" || body.action === "reject") {
+    const status = body.action === "approve" ? "approved" : "rejected";
+    sets.push("status = ?", "reviewed_by = ?", `reviewed_at = ${now}`);
+    binds.push(status, me.uid);
+    // 从待审转为通过时，补上「最后回复时间」，让它在列表里有合理的排序基准
+    if (status === "approved" && post.status !== "approved") {
+      sets.push(`last_reply_at = COALESCE(last_reply_at, ${now})`);
+    }
+  }
+  if (typeof body.isPinned === "boolean") {
+    sets.push("is_pinned = ?");
+    binds.push(body.isPinned ? 1 : 0);
+  }
+  if (typeof body.isLocked === "boolean") {
+    sets.push("is_locked = ?");
+    binds.push(body.isLocked ? 1 : 0);
+  }
+  if (sets.length === 0) throw httpError(400, "没有可执行的审核操作");
+
+  sets.push(`updated_at = ${now}`);
+  binds.push(postId);
+
+  await db.prepare(`UPDATE forum_posts SET ${sets.join(", ")} WHERE id = ?`)
+    .bind(...binds).run();
+
+  return json({ ok: true });
+}
+
+/** POST /forum/comments/:id/moderate —— 评论审核 */
+async function forumModerateComment(request, env, me, commentId) {
+  if (!canReviewForum(me.role)) throw httpError(403, "需要审核员及以上权限");
+  const db = forumDb(env);
+  const body = await request.json().catch(() => null);
+  const action = body && body.action;
+  if (action !== "approve" && action !== "reject") throw httpError(400, "action 只能是 approve/reject");
+
+  const c = await db.prepare(
+    "SELECT id, post_id, status, parent_id FROM forum_comments WHERE id = ?"
+  ).bind(commentId).first();
+  if (!c) throw httpError(404, "评论不存在");
+  if (c.status === "approved" && action === "approve") return json({ ok: true });
+
+  const status = action === "approve" ? "approved" : "rejected";
+  await db.prepare(
+    `UPDATE forum_comments
+       SET status = ?, reviewed_by = ?, reviewed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     WHERE id = ?`
+  ).bind(status, me.uid, commentId).run();
+
+  // 维护帖子上的统计：仅在状态真正变化时增减
+  const wasApproved = c.status === "approved";
+  const nowApproved = status === "approved";
+  if (!wasApproved && nowApproved) {
+    await db.prepare(
+      `UPDATE forum_posts
+         SET reply_count = reply_count + 1,
+             last_reply_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+       WHERE id = ?`
+    ).bind(c.post_id).run();
+  } else if (wasApproved && !nowApproved) {
+    await db.prepare(
+      "UPDATE forum_posts SET reply_count = MAX(reply_count - 1, 0) WHERE id = ?"
+    ).bind(c.post_id).run();
+  }
+
+  return json({ ok: true });
+}
+
+/** GET /forum/pending —— 审核队列（帖子 + 评论） */
+async function forumPending(env, me) {
+  if (!canReviewForum(me.role)) throw httpError(403, "需要审核员及以上权限");
+  const db = forumDb(env);
+
+  const posts = await db.prepare(
+    `SELECT ${POST_FIELDS} FROM forum_posts p
+     JOIN forum_categories c ON c.id = p.category_id
+     WHERE p.status = 'pending'
+     ORDER BY p.created_at ASC LIMIT 100`
+  ).all();
+
+  const cmts = await db.prepare(
+    `SELECT cm.id, cm.post_id, cm.body, cm.author_name, cm.author_role, cm.created_at,
+            p.title AS post_title
+     FROM forum_comments cm JOIN forum_posts p ON p.id = cm.post_id
+     WHERE cm.status = 'pending'
+     ORDER BY cm.created_at ASC LIMIT 100`
+  ).all();
+
+  return {
+    posts: (posts.results || []).map((r) => postRow(r, false)),
+    comments: (cmts.results || []).map((c) => ({
+      id: c.id, postId: c.post_id, postTitle: c.post_title,
+      body: c.body, authorName: c.author_name, authorRole: c.author_role,
+      createdAt: c.created_at,
+    })),
+  };
+}
+
+/** DELETE /forum/posts/:id —— 作者删自己的待审帖；审核员以上可删任意 */
+async function forumDeletePost(env, me, postId) {
+  const db = forumDb(env);
+  const post = await db.prepare(
+    "SELECT id, author_id, status FROM forum_posts WHERE id = ?"
+  ).bind(postId).first();
+  if (!post) throw httpError(404, "帖子不存在");
+
+  const isOwnerPending = post.author_id === me.uid && post.status === "pending";
+  if (!canReviewForum(me.role) && !isOwnerPending) {
+    throw httpError(403, "无权删除该帖子");
+  }
+  await db.prepare("DELETE FROM forum_posts WHERE id = ?").bind(postId).run();
+  return json({ ok: true });
+}
+
+/**
+ * 论坛总入口。
+ * 路径：
+ *   GET  /forum/categories
+ *   GET  /forum/posts
+ *   GET  /forum/posts/:id
+ *   POST /forum/posts
+ *   POST /forum/posts/:id/comments
+ *   POST /forum/posts/:id/like
+ *   POST /forum/posts/:id/moderate
+ *   POST /forum/comments/:id/moderate
+ *   GET  /forum/pending
+ *   DELETE /forum/posts/:id
+ */
+async function forumRouter(request, env) {
+  const url = new URL(request.url);
+  const rest = url.pathname.slice("/forum".length).replace(/\/+$/, "");
+  const method = request.method;
+
+  // 只有需要身份的写操作才强制登录；读操作允许匿名
+  const me = await forumIdentity(request, env);
+
+  // ---- 无需登录 ----
+  if (method === "GET" && rest === "/categories") {
+    return json({ categories: await forumCategories(env) });
+  }
+  if (method === "GET" && rest === "/posts") {
+    return json(await forumListPosts(url, env, me));
+  }
+
+  // 帖子详情允许匿名读取（待审内容在 forumGetPost 内部按作者/审核员判断可见性）
+  let m = rest.match(/^\/posts\/(\d+)$/);
+  if (m && method === "GET") {
+    return json(await forumGetPost(Number(m[1]), env, me, true));
+  }
+
+  // ---- 以下都需要登录 ----
+  if (!me) throw httpError(401, "需要登录");
+
+  if (method === "GET" && rest === "/pending") {
+    return json(await forumPending(env, me));
+  }
+  if (method === "POST" && rest === "/posts") {
+    return await forumCreatePost(request, env, me);
+  }
+
+  if (m && method === "DELETE") {
+    return await forumDeletePost(env, me, Number(m[1]));
+  }
+
+  m = rest.match(/^\/posts\/(\d+)\/(comments|like|moderate)$/);
+  if (m && method === "POST") {
+    const id = Number(m[1]);
+    if (m[2] === "comments") return await forumCreateComment(request, env, me, id);
+    if (m[2] === "like") return await forumToggleLike(env, me, id);
+    if (m[2] === "moderate") return await forumModerate(request, env, me, id);
+  }
+
+  m = rest.match(/^\/comments\/(\d+)\/moderate$/);
+  if (m && method === "POST") {
+    return await forumModerateComment(request, env, me, Number(m[1]));
+  }
+
+  throw httpError(404, "未知论坛端点");
+}
+
 // ============ 通用数据代理（业务表 CRUD 全部经此）============
 // 路径 /api/<table>?<rest查询> → Supabase REST /rest/v1/<table>?<rest查询>
 // 读取(GET) 允许匿名（公开数据由 RLS 控制）；写操作(POST/PATCH/DELETE) 要求登录 JWT，
@@ -593,6 +1126,8 @@ export default {
       if (path.startsWith("/api/auth/")) return await authProxy(request, env);
       // 通用数据代理：所有业务表 CRUD 经此转发到 PostgREST（RLS 在库层强制）
       if (path.startsWith("/api/")) return await apiProxy(request, env);
+      // 论坛：帖子与评论存 Cloudflare D1，权限判断在 forumRouter 内完成
+      if (path === "/forum" || path.startsWith("/forum/")) return await forumRouter(request, env);
 
       switch (path) {
         case "/submit-attempt": return await submitAttempt(request, env);

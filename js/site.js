@@ -21,6 +21,8 @@ function markCurrentNav() {
   $$('[data-nav]').forEach(function (a) {
     var target = a.getAttribute('data-nav');
     var isCurrent = (target === file) ||
+      // 论坛详情页归到「论坛」这一项
+      (target === 'posts.html' && (file === 'posts.html' || file === 'post.html')) ||
       // 登录页与注册/管理台归到同一组，避免两者都不高亮
       (target === 'login.html' && file === 'login.html');
     if (isCurrent) {
@@ -169,12 +171,20 @@ async function probeBackend() {
 
 /* ---------------- 每页启动 ---------------- */
 
+/**
+ * 会话恢复完成的信号。页面脚本若需要按角色渲染（论坛、管理台），
+ * 先 await 这个 Promise，避免读到还没恢复出来的 currentRole。
+ * 在 DOMContentLoaded 里赋值，而页面脚本的监听器注册在本文件之后，
+ * 所以页面脚本拿到的一定是已赋值的那个 Promise。
+ */
+var authReady = Promise.resolve();
+
 document.addEventListener('DOMContentLoaded', function () {
   markCurrentNav();
   initNavToggle();
   renderFooter();
   // 恢复登录态（异步；导航右侧身份区会随后填充）
-  initAuth().catch(function (err) {
+  authReady = initAuth().catch(function (err) {
     console.error('[initAuth] 失败', err);
   });
 });
