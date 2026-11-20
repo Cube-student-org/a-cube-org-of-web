@@ -51,6 +51,44 @@
  * 部署：Cloudflare 控制台 → Workers & Pages → Create → 粘贴本文件 → Save and deploy
  */
 
+/**
+ * 魔方比赛成绩系统 - Cloudflare Workers 单文件版
+ * 适用于 Cloudflare 网页控制台的在线编辑器（单文件 Worker，无 import 依赖）。
+ *
+ * 四个安全端点（同域名下不同路径）：
+ *   POST /submit-attempt      成绩提交（编辑员以上，服务端定状态）
+ *   POST /review-attempt      审核成绩（审核员+，防自审）
+ *   POST /assign-role         角色管理（管理员，只能授低于管理员的角色）
+ *   POST /admin-create-user   管理员建号（仅管理员；用 service_role 调 Auth Admin 建 auth.users）
+ *
+ * 通用数据代理（业务表 CRUD 全部经此，浏览器不再直连 Supabase 数据表）：
+ *   GET  /api/<table>?<rest查询>    读取（匿名可访问公开数据，RLS 生效）
+ *   POST /api/<table>               插入（要求登录 JWT，RLS 生效）
+ *   PATCH/DELETE /api/<table>?<筛选> 更新/删除（要求登录 JWT，RLS 生效）
+ *   —— 所有请求以调用者 JWT 身份转发到 PostgREST，权限由数据库 RLS 强制。
+ *
+ * 认证代理（浏览器不引入 supabase-js、不持有 Supabase URL/Key）：
+ *   POST /api/auth/login     {code,password} → 换 access/refresh token
+ *   POST /api/auth/refresh   {refresh_token} → 刷新 access token
+ *   POST /api/auth/logout    {refresh_token} → 使会话失效
+ *   POST /api/auth/password  Bearer + {new_password} → 修改密码
+ *   GET  /api/auth/user      Bearer → 当前用户信息
+ *   —— 前端持久化 token，并随 /api/* 请求带 Authorization: Bearer <access>。
+ *
+ * 环境变量（在 Worker → Settings → Variables 配置）：
+ *   SUPABASE_URL              如 https://xxxx.supabase.co
+ *   SUPABASE_ANON_KEY        Supabase Anon Key（公开可下发；仅作 apikey 头，权限由 RLS 强制）
+ *   SUPABASE_SERVICE_ROLE_KEY Supabase Service Role Key（仅服务端用，绝不下发浏览器；
+ *                            且只用于 /admin-create-user 调 Auth Admin API 建号；
+ *                            数据面操作仍走调用者 JWT + RLS，不被 service_role 绕过）
+ *
+ * 安全说明：本 Worker 的【数据面】操作（提交/审核/改角色）均以调用者的登录 JWT 身份执行，
+ * 由数据库 RLS 在数据库层强制权限。SERVICE_ROLE_KEY 仅用于管理员建号这一天然高权限动作，
+ * 永不下发到浏览器，因此 Workers 环境不存在可滥用数据面的高权限凭证。
+ *
+ * 部署：Cloudflare 控制台 → Workers & Pages → Create → 粘贴本文件 → Save and deploy
+ */
+
 // ============ 工具函数 ============
 
 // 用调用者 JWT 向 Supabase Auth 换取用户身份 → { uid } 或抛错
@@ -185,6 +223,33 @@ const SUBMIT_ALLOWED_FIELDS = [
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CUBE_TYPES = ["smart", "non_smart"];
 
+/**
+ * 外链字段的协议白名单。
+ *
+ * video_url 会被前端原样拼进 <a href="...">（js/page-results.js），而页面没有 CSP，
+ * 所以 javascript: / data: / vbscript: 一旦入库，就是「录入员投毒 → 任何浏览者点击即执行」的
+ * 存储型 XSS。escHtml 只转义 HTML 实体，管不了协议，必须在这里按协议白名单过滤。
+ *
+ * 空值按「没填」处理，返回 null。
+ */
+function sanitizeLinkUrl(v, label = "链接") {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v !== "string") throw httpError(400, `${label} 必须是字符串`);
+  const s = v.trim();
+  if (!s) return null;
+  if (s.length > 500) throw httpError(400, `${label} 最多 500 字`);
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch (_) {
+    throw httpError(400, `${label} 必须是完整的 http(s) 链接`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw httpError(400, `${label} 只允许 http/https 链接`);
+  }
+  return s;
+}
+
 /** 校验 UUID 格式，非法返回 false */
 function isUuid(v) {
   return typeof v === "string" && UUID_RE.test(v);
@@ -249,6 +314,12 @@ async function submitAttempt(request, env) {
   for (const f of SUBMIT_ALLOWED_FIELDS) {
     // solve_time 由哨兵值单独处理，跳过；is_dnf/is_dns 由哨兵翻译后覆盖
     if (f === "solve_time") continue;
+    // video_url 是唯一的外链字段，额外过一遍协议白名单
+    if (f === "video_url") {
+      const url = sanitizeLinkUrl(body.video_url, "video_url");
+      if (url) record.video_url = url;
+      continue;
+    }
     if (body[f] !== undefined && body[f] !== null && body[f] !== "") record[f] = body[f];
   }
   // 哨兵翻译：-1 → DNF，-2 → DNS；有哨兵时 solve_time 存 null
@@ -313,6 +384,110 @@ async function reviewAttempt(request, env) {
     throw httpError(409, "该成绩已被处理，请刷新后重试"); // 并发下未命中（0 行）→ 冲突
   }
   return json({ ok: true, status });
+}
+
+// ============ 端点 2b：成绩软删除 / 回收站 / 恢复 / 彻底删除 ============
+// 为什么不走通用代理：deleted_at / deleted_by 在 PROXY_READONLY_COLUMNS 里被禁写。
+// 放任前端 PATCH 这两个字段，等于同时打开两条路——
+//   ① 把一条已删除的成绩「复活」；
+//   ② 把一条在用的成绩标记成已删除（绕过删除权限，且它立刻从所有人视野里消失）。
+//
+// 为什么不直接 DELETE：成绩删掉无法重算，一次误操作或一次盗号都不可逆，
+// 所以删除只打标记，数据留着，审核员能捞回来。
+//
+// 为什么这里要用 service_role：attempts 的读策略要求 deleted_at IS NULL，
+// 已删除的行对所有人（含审核员）不可见，用调用者 JWT 连自己都查不到，没法恢复。
+// 因此回收站读取与恢复走 service_role，权限判断在上面用 role 做——这是本文件里
+// 少数几处绕过 RLS 的地方，所以判断必须写死、不能依赖调用方传值。
+async function moderateAttempt(request, env) {
+  const { uid, token } = await verifyCallerJwt(env, request.headers.get("Authorization"));
+  const role = await fetchUserRole(env, uid, token);
+  const isReviewer = role === "reviewer" || role === "admin";
+  if (!isReviewer && role !== "editor") throw httpError(403, "需要编辑员及以上权限");
+
+  const body = await request.json().catch(() => null);
+  const { attemptId, action } = body || {};
+  if (!isUuid(attemptId) || !["delete", "restore", "purge"].includes(action)) {
+    throw httpError(400, "参数错误：attemptId 必须是合法 UUID，action 只能是 delete/restore/purge");
+  }
+
+  const readResp = await supabaseAdminRest(env, `/rest/v1/attempts?select=id,status,submitted_by,deleted_at&id=eq.${attemptId}`, "GET");
+  if (!readResp.ok) throw httpError(500, "查询成绩失败");
+  const rows = await readResp.json();
+  const target = Array.isArray(rows) ? rows[0] : null;
+  if (!target) throw httpError(404, "成绩不存在");
+
+  if (action === "delete") {
+    // 编辑员只能删自己的待审提交；审核员以上可删任意（与原来的删除策略一致）
+    if (!isReviewer && (target.submitted_by !== uid || target.status !== "pending")) {
+      throw httpError(403, "只能删除自己提交的待审核成绩");
+    }
+    if (target.deleted_at) throw httpError(400, "该成绩已在回收站中");
+
+    // 乐观锁：过滤条件带 deleted_at=is.null，并发重复删除时影响 0 行 → 409
+    const upd = await supabaseAdminRest(env,
+      `/rest/v1/attempts?id=eq.${attemptId}&deleted_at=is.null&select=id`,
+      "PATCH",
+      { deleted_at: new Date().toISOString(), deleted_by: uid });
+    if (!upd.ok) {
+      const err = await upd.json().catch(() => null);
+      throw httpError(500, (err && err.message) || "删除失败");
+    }
+    const out = await upd.json();
+    if (!Array.isArray(out) || !out.length) throw httpError(409, "该成绩已被处理，请刷新后重试");
+    return json({ ok: true, action: "delete" });
+  }
+
+  if (action === "restore") {
+    if (!isReviewer) throw httpError(403, "需要审核员及以上权限");
+    if (!target.deleted_at) throw httpError(400, "该成绩没有被删除");
+
+    const upd = await supabaseAdminRest(env,
+      `/rest/v1/attempts?id=eq.${attemptId}&deleted_at=not.is.null&select=id`,
+      "PATCH",
+      { deleted_at: null, deleted_by: null });
+    if (!upd.ok) {
+      const err = await upd.json().catch(() => null);
+      throw httpError(500, (err && err.message) || "恢复失败");
+    }
+    const out = await upd.json();
+    if (!Array.isArray(out) || !out.length) throw httpError(409, "该成绩状态已变化，请刷新后重试");
+    return json({ ok: true, action: "restore" });
+  }
+
+  // purge：彻底删除。只允许管理员，且只能对「已在回收站」的行操作——
+  // 否则它就是一条绕过软删除、直接抹掉在用成绩的捷径。
+  if (role !== "admin") throw httpError(403, "只有管理员可以彻底删除成绩");
+  if (!target.deleted_at) throw httpError(400, "只能彻底删除回收站中的成绩");
+
+  const del = await supabaseAdminRest(env, `/rest/v1/attempts?id=eq.${attemptId}&deleted_at=not.is.null`, "DELETE");
+  if (!del.ok) {
+    const err = await del.json().catch(() => null);
+    throw httpError(500, (err && err.message) || "彻底删除失败");
+  }
+  return json({ ok: true, action: "purge" });
+}
+
+// 回收站列表：只返回被软删除的行。同样用 service_role（RLS 对已删除行不可见），
+// 权限用 role 卡在审核员以上。关联的人名/项目名交给前端用已有的 CON_BASE 索引去换，
+// 避免在这里依赖 PostgREST 的关系名。
+async function listRecycle(request, env) {
+  const { uid, token } = await verifyCallerJwt(env, request.headers.get("Authorization"));
+  const role = await fetchUserRole(env, uid, token);
+  if (role !== "reviewer" && role !== "admin") throw httpError(403, "需要审核员及以上权限");
+
+  const url = new URL(request.url);
+  const limit = intParam(url.searchParams.get("limit"), 100, 1, 200);
+
+  const resp = await supabaseAdminRest(env,
+    `/rest/v1/attempts?select=id,competition_event_id,participant_id,attempt_number,solve_time,` +
+    `is_dnf,is_plus_two,is_dns,cube_type,status,submitted_by,deleted_at,deleted_by` +
+    `&deleted_at=not.is.null&order=deleted_at.desc&limit=${limit}`,
+    "GET");
+  if (!resp.ok) throw httpError(500, "读取回收站失败");
+  const rows = await resp.json();
+  const items = Array.isArray(rows) ? rows : [];
+  return json({ items, total: items.length });
 }
 
 // ============ 端点 3：角色管理 ============
@@ -956,9 +1131,27 @@ async function forumRouter(request, env) {
 // 路径 /api/<table>?<rest查询> → Supabase REST /rest/v1/<table>?<rest查询>
 // 读取(GET) 允许匿名（公开数据由 RLS 控制）；写操作(POST/PATCH/DELETE) 要求登录 JWT，
 // 以调用者身份转发，权限由数据库 RLS 强制。所有请求只使用服务端 anon key 作为 apikey 头。
+//
+// 表名必须精确命中白名单，原因有两条：
+//   1) /api/rpc/<fn> 是 PostgREST 的 RPC 入口，会直接调用数据库函数。本代理从不需要它，
+//      但将来一旦出现 SECURITY DEFINER 函数，它就是绕过 RLS 的直通车；
+//   2) /api/<table>/<子路径>、/api/../x、/api/%2e%2e/x 这类多段/穿越路径拼进上游 URL 后，
+//      可能被 fetch 的 URL 解析器改写成别的端点。
+const PROXY_TABLES = new Set([
+  "competitions", "events", "competition_events", "participants", "attempts", "profiles",
+]);
+
+// 只允许受控端点写入的列：提交人 / 审核轨迹 / 软删除标记。
+// 这些字段一旦能从通用代理改，权限链就断了：
+//   改 submitted_by → 把「自审」洗成「他人提交」，绕过防自审触发器；
+//   改 deleted_at    → 复活一条已被删除的成绩，或把在用的成绩标记成已删除。
+const PROXY_READONLY_COLUMNS = ["submitted_by", "reviewed_by", "reviewed_at", "deleted_at", "deleted_by"];
+
 async function apiProxy(request, env) {
   const url = new URL(request.url);
-  const tail = url.pathname.slice("/api/".length) + url.search; // 含查询串，如 "competitions?select=*&order=x"
+  const table = url.pathname.slice("/api/".length);
+  if (!PROXY_TABLES.has(table)) throw httpError(404, "表不存在");
+  const tail = table + url.search; // 含查询串，如 "competitions?select=*&order=x"
   const method = request.method;
   const authHeader = request.headers.get("Authorization");
 
@@ -976,6 +1169,23 @@ async function apiProxy(request, env) {
   let body;
   if (method === "POST" || method === "PATCH") {
     body = await request.json().catch(() => null);
+  }
+
+  // 写入前的字段级校验。通用代理是 /submit-attempt 之外的第二条写入通道，
+  // 不在这里堵，前面那套白名单就等于形同虚设。
+  if (body && (method === "POST" || method === "PATCH")) {
+    for (const row of Array.isArray(body) ? body : [body]) {
+      if (!row || typeof row !== "object") continue;
+
+      for (const col of PROXY_READONLY_COLUMNS) {
+        if (col in row) throw httpError(400, `不能通过该接口修改 ${col}`);
+      }
+
+      // video_url 与 /submit-attempt 同样做协议白名单（存储型 XSS 的另一条入口）
+      if (table === "attempts" && "video_url" in row && row.video_url) {
+        row.video_url = sanitizeLinkUrl(row.video_url, "video_url");
+      }
+    }
   }
 
   const headers = {
@@ -1147,6 +1357,8 @@ export default {
       switch (path) {
         case "/submit-attempt": return await submitAttempt(request, env);
         case "/review-attempt": return await reviewAttempt(request, env);
+        case "/attempts/moderate": return await moderateAttempt(request, env);
+        case "/attempts/recycle":  return await listRecycle(request, env);
         case "/assign-role":    return await assignRole(request, env);
         case "/admin-create-user": return await adminCreateUser(request, env);
         default: return json({ error: "未知端点" }, 404);

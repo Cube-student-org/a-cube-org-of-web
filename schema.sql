@@ -154,7 +154,15 @@ ALTER TABLE attempts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'appr
 ALTER TABLE attempts ADD COLUMN IF NOT EXISTS submitted_by UUID REFERENCES auth.users(id) ON DELETE SET NULL;
 ALTER TABLE attempts ADD COLUMN IF NOT EXISTS reviewed_by UUID REFERENCES auth.users(id) ON DELETE SET NULL;
 ALTER TABLE attempts ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+-- 软删除：删除只打标记，数据保留，审核员可在回收站恢复。
+-- 成绩删掉就无法重算，一次误操作或一次盗号都可能造成不可逆后果，所以不做硬删。
+ALTER TABLE attempts ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE attempts ADD COLUMN IF NOT EXISTS deleted_by UUID REFERENCES auth.users(id) ON DELETE SET NULL;
+-- 部分索引：回收站查询只扫已删除的少量行，不拖累正常查询
+CREATE INDEX IF NOT EXISTS idx_attempts_deleted_at ON attempts(deleted_at) WHERE deleted_at IS NOT NULL;
 
+COMMENT ON COLUMN attempts.deleted_at IS '软删除时间；非空=已进回收站。正常查询一律过滤 IS NULL';
+COMMENT ON COLUMN attempts.deleted_by IS '执行删除的人';
 COMMENT ON COLUMN attempts.status IS '审核状态：pending=待审核, approved=已通过, rejected=已驳回。存量数据默认 approved';
 COMMENT ON COLUMN attempts.submitted_by IS '提交者（普通用户提交时记录）';
 COMMENT ON COLUMN attempts.reviewed_by IS '审核人';
@@ -256,12 +264,17 @@ CREATE POLICY "editor write participants" ON participants
 ALTER TABLE attempts ENABLE ROW LEVEL SECURITY;
 
 -- 读：已通过的对所有人可见；待审/已驳回仅审核员以上和提交者本人可见
+--     软删除的行对所有人隐藏（含审核员）—— 回收站走独立的 /attempts/recycle 端点，
+--     由 Worker 校验角色后用 service_role 读，这样前端任何查询都不会混进已删除数据。
 DROP POLICY IF EXISTS "attempts read" ON attempts;
 CREATE POLICY "attempts read" ON attempts
     FOR SELECT USING (
-        status = 'approved'
-        OR is_reviewer_or_above()
-        OR (auth.uid() IS NOT NULL AND submitted_by = auth.uid())
+        deleted_at IS NULL
+        AND (
+            status = 'approved'
+            OR is_reviewer_or_above()
+            OR (auth.uid() IS NOT NULL AND submitted_by = auth.uid())
+        )
     );
 
 -- 写：仅管理员可直接录入已通过成绩（最高权限）；
@@ -277,27 +290,34 @@ CREATE POLICY "attempts insert" ON attempts
 
 -- 改：审核员以上可改任何成绩（含审核状态）；
 --     编辑员可修正已通过的成绩但不能改审核状态，也可改自己的待审提交；
---     普通用户无写入权
+--     普通用户无写入权；已进回收站的行不可再改（恢复要经过受控端点）
 DROP POLICY IF EXISTS "attempts update" ON attempts;
 CREATE POLICY "attempts update" ON attempts
     FOR UPDATE TO authenticated
     USING (
-        is_reviewer_or_above()
-        OR (is_editor_or_above() AND status = 'approved')
-        OR (is_editor_or_above() AND auth.uid() IS NOT NULL AND submitted_by = auth.uid() AND status = 'pending')
+        deleted_at IS NULL
+        AND (
+            is_reviewer_or_above()
+            OR (is_editor_or_above() AND status = 'approved')
+            OR (is_editor_or_above() AND auth.uid() IS NOT NULL AND submitted_by = auth.uid() AND status = 'pending')
+        )
     )
     WITH CHECK (
-        is_reviewer_or_above()
-        OR (is_editor_or_above() AND status = 'approved')
-        OR (is_editor_or_above() AND auth.uid() IS NOT NULL AND submitted_by = auth.uid() AND status = 'pending')
+        deleted_at IS NULL
+        AND (
+            is_reviewer_or_above()
+            OR (is_editor_or_above() AND status = 'approved')
+            OR (is_editor_or_above() AND auth.uid() IS NOT NULL AND submitted_by = auth.uid() AND status = 'pending')
+        )
     );
 
--- 删：编辑员以上；编辑员只能删自己的待审提交
+-- 删：不再允许任何人直接硬删。
+--     前端「删除」改为调 /attempts/moderate 打软删除标记；
+--     只有管理员能在回收站里对「已软删除」的行做彻底删除（清空回收站）。
 DROP POLICY IF EXISTS "attempts delete" ON attempts;
 CREATE POLICY "attempts delete" ON attempts
     FOR DELETE TO authenticated USING (
-        is_reviewer_or_above()
-        OR (is_editor_or_above() AND auth.uid() IS NOT NULL AND submitted_by = auth.uid() AND status = 'pending')
+        is_admin() AND deleted_at IS NOT NULL
     );
 
 -- ============================================
@@ -305,10 +325,21 @@ CREATE POLICY "attempts delete" ON attempts
 -- ============================================
 
 -- ① 防自审：任何角色都不能审核自己提交的成绩（含触发器层面的 final 防线）
+--    必须同时比对 OLD 与 NEW：只比对 NEW 的话，攻击者先把 submitted_by 改成 null（或改成别人）
+--    再改 status，触发器就看不到「自己审自己」了。真实攻击链：
+--      1. reviewer 提交成绩 → pending，submitted_by = 自己
+--      2. PATCH /api/attempts 把 submitted_by 洗成 null
+--      3. POST /review-attempt 审核通过
+--    auth.uid() 为空说明不是普通用户请求（service_role 运维操作，或外键 ON DELETE SET NULL
+--    这类系统动作），此时放行 —— 这类操作本来就能绕过 RLS，在这里拦只会导致删号失败。
 CREATE OR REPLACE FUNCTION prevent_self_review()
 RETURNS TRIGGER AS $$
 BEGIN
-    IF NEW.submitted_by IS NOT NULL AND NEW.submitted_by = auth.uid() THEN
+    IF auth.uid() IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF (NEW.submitted_by IS NOT NULL AND NEW.submitted_by = auth.uid())
+       OR (OLD.submitted_by IS NOT NULL AND OLD.submitted_by = auth.uid()) THEN
         RAISE EXCEPTION '不能审核自己提交的成绩';
     END IF;
     RETURN NEW;
@@ -322,16 +353,28 @@ CREATE TRIGGER trg_prevent_self_review
     WHEN (NEW.status IS DISTINCT FROM OLD.status)
     EXECUTE FUNCTION prevent_self_review();
 
--- ② 列级保护：普通用户/编辑员 UPDATE 成绩时禁止改写审核轨迹列（reviewed_by / reviewed_at）
---    实现方式：若新值非空则校验写入者必须是审核员以上
+-- ② 列级保护：
+--    1) submitted_by 一律不可改写 —— 它是「谁提交的」这个审计事实，改了它就能把自审洗成他人提交；
+--    2) reviewed_by / reviewed_at 仅审核员以上可写；
+--    3) status 仅审核员以上可改 —— 编辑员「可修正已通过成绩」不等于「可以把 pending 改成 approved」。
+--    auth.uid() 为空时放行，理由同上（系统动作 / service_role 运维）。
 CREATE OR REPLACE FUNCTION protect_review_columns()
 RETURNS TRIGGER AS $$
 BEGIN
+    IF auth.uid() IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.submitted_by IS DISTINCT FROM OLD.submitted_by THEN
+        RAISE EXCEPTION '不能修改成绩的提交人';
+    END IF;
     IF (NEW.reviewed_by IS DISTINCT FROM OLD.reviewed_by
         OR NEW.reviewed_at IS DISTINCT FROM OLD.reviewed_at) THEN
         IF NOT is_reviewer_or_above() THEN
             RAISE EXCEPTION '无权修改审核轨迹（reviewed_by / reviewed_at）';
         END IF;
+    END IF;
+    IF NEW.status IS DISTINCT FROM OLD.status AND NOT is_reviewer_or_above() THEN
+        RAISE EXCEPTION '只有审核员及以上可以改变审核状态';
     END IF;
     RETURN NEW;
 END;

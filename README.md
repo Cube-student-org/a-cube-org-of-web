@@ -39,6 +39,7 @@ js/content.js       ★ 组织内容数据（改文案先看这里）
 js/site.js          导航、页脚、架构图等共用渲染
 js/md.js            迷你 Markdown 渲染器（章程正文用，零依赖）
 js/forum.js         论坛公共层（接口封装 / 时间格式 / 状态标签）
+js/console-*.js     管理台各功能区（数据 / 成绩 / 用户 / 帖审核 / 回收站）
 js/page-*.js        各页面逻辑
 js/consent.js       首次访问的访问须知门禁
 js/captcha.js       登录页本地验证码（Canvas，非安全边界）
